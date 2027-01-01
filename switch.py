@@ -99,7 +99,7 @@ def choose_port(old):
         # ss -Hlnt: State Recv-Q Send-Q LocalAddress:Port PeerAddress:Port
         occupied = {int(row.split()[3].rsplit(':', 1)[1]) for row in rows}
         blocked = occupied | {old}
-        print(f'当前 SSH 端口：{old}   TCP 端口范围：1–65535（建议 1024–65535）')
+        print(f'待替换 SSH 端口：{old}   TCP 端口范围：1–65535（建议 1024–65535）')
         print('不可选端口（当前 SSH 及其他 TCP 监听）：' +
               '、'.join(map(str, sorted(blocked))), flush=True)
         try:
@@ -149,6 +149,37 @@ def confirm():
     require(ready and sys.stdin.readline().strip() == 'YES', '超时或取消')
 
 
+def socket_ports(listen):
+    pattern = r'(\S+):(\d+) \(Stream\)'
+    groups = {}
+    for host, number in re.findall(pattern, listen):
+        groups.setdefault(port(number), []).append(host)
+    require(groups and not re.sub(pattern, '', listen).strip(),
+            f'无法解析 socket 监听 {listen}')
+    modes = {tuple(sorted(hosts)) for hosts in groups.values()}
+    pair = ('0.0.0.0', '[::]')
+    require(len(modes) == 1 and next(iter(modes)) in (pair, ('[::]',), ('*',)),
+            f'端口使用不同绑定方式或限制了监听地址，保留原配置 {listen}')
+    return sorted(groups), pair in modes
+
+
+def select_source(current, requested, unattended):
+    require(current, '没有可替换的 SSH 端口')
+    if requested is not None:
+        require(requested in current, f'指定的旧端口不在 SSH 监听列表 {current}')
+        return requested
+    if len(current) == 1:
+        return current[0]
+    print(f'当前 SSH 监听端口：{current}')
+    require(not unattended and sys.stdin.isatty(),
+            '多个 SSH 端口，请用 --from-port 指定要替换的端口')
+    while True:
+        value = input('请选择要替换的旧端口（其他端口保留）：').strip()
+        if value in map(str, current):
+            return int(value)
+        print('请输入列表中的端口号。')
+
+
 def switch(args):
     sock = system('is-active', 'ssh.socket', check=False) == 'active'
     unit = 'ssh.socket' if sock else 'ssh.service'
@@ -163,21 +194,19 @@ def switch(args):
         require(not DROP.is_symlink() and
                 (not DROP.exists() or DROP.read_text().startswith(MARK)), '覆盖文件冲突')
         listen = system('show', unit, '-p', 'Listen', '--value')
-        entries = re.findall(r'(\S+):(\d+) \(Stream\)', listen)
-        hosts = sorted(host for host, _ in entries)
-        dual = hosts == ['0.0.0.0', '[::]']
-        require((dual or hosts in (['[::]'], ['*'])) and
-                len(set(p for _, p in entries)) == 1 and
-                len(entries) == listen.count('('), f'非标准 socket 监听 {listen}')
-        # Wake socket-activated sshd so its runtime directory exists for sshd -t.
-        verify([int(entries[0][1])])
-    current = effective()
-    require(len(current) == 1, '仅支持单端口配置')
-    old = current[0]
-    if sock:
-        require(old == int(entries[0][1]), 'socket 与 sshd 端口不一致')
+        current, dual = socket_ports(listen)
+        # Wake socket-activated sshd before checking its configuration.
+        verify(current)
+        configured = effective()
+        if configured != current:
+            print(f'sshd 配置端口 {configured} 与 socket 不同，将按实际 socket 监听列表切换。')
     else:
-        verify([old])
+        current = sorted(set(effective()))
+        verify(current)
+    old = select_source(current, args.from_port, args.yes)
+    keep = [p for p in current if p != old]
+    if keep:
+        print(f'待替换端口 {old}，保留 SSH 端口 {keep}')
     new = args.port if args.port is not None else choose_port(old)
     if new == old:
         print(f'{old} 已生效，SSH 响应正常')
@@ -191,7 +220,7 @@ def switch(args):
     if ufw and not args.ufw:
         print('保留现有 UFW 规则，请确保已放行新端口。')
     if not args.yes:
-        require(sys.stdin.isatty() and input('开始双端口验证？[y/N] ').lower() == 'y', '取消')
+        require(sys.stdin.isatty() and input('开始新旧端口并行验证？[y/N] ').lower() == 'y', '取消')
 
     base = BACKUPS
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -223,10 +252,10 @@ def switch(args):
                     '已存在相关 UFW 规则，请检查后省略 --ufw')
             run('ufw', *rule)
             added = True
-        apply([old, new])
+        apply(current + [new])
         if not args.yes:
             confirm()
-        apply([new])
+        apply(sorted(keep + [new]))
         require(system('is-enabled', unit) == 'enabled', '开机启动检查失败')
     except BaseException:
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -241,7 +270,7 @@ def switch(args):
                     else:
                         path.unlink(missing_ok=True)
                 activate(sock)
-                verify([old], new)
+                verify(current, new)
             if added:
                 run('ufw', '--force', 'delete', *rule)
         except Exception as error:
@@ -257,6 +286,7 @@ def interrupted(*_):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('port', nargs='?', type=port)
+    parser.add_argument('--from-port', type=port, help='指定要替换的旧 SSH 端口')
     parser.add_argument('--check', action='store_true', help='仅预检')
     parser.add_argument('--yes', action='store_true', help='跳过人工登录确认')
     parser.add_argument('--ufw', action='store_true', help='允许所有来源访问新端口')
