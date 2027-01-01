@@ -6,6 +6,8 @@ curl -fsSL https://raw.githubusercontent.com/LitchiCherry/Ubuntu-SSH-port-switch
 
 已下载脚本后，可直接指定端口
 sudo python3 switch.py 2222
+sudo python3 switch.py --add 2222
+sudo python3 switch.py --delete 22
 """
 import argparse
 import fcntl
@@ -93,13 +95,13 @@ def listeners(p):
     return run('ss', '-Hlnpt', f'sport = :{p}')
 
 
-def choose_port(old):
+def choose_port(current):
     while True:
         rows = run('ss', '-Hlnt').splitlines()
         # ss -Hlnt: State Recv-Q Send-Q LocalAddress:Port PeerAddress:Port
         occupied = {int(row.split()[3].rsplit(':', 1)[1]) for row in rows}
-        blocked = occupied | {old}
-        print(f'待替换 SSH 端口：{old}   TCP 端口范围：1–65535（建议 1024–65535）')
+        blocked = occupied | set(current)
+        print(f'当前 SSH 端口：{current}   TCP 端口范围：1–65535（建议 1024–65535）')
         print('不可选端口（当前 SSH 及其他 TCP 监听）：' +
               '、'.join(map(str, sorted(blocked))), flush=True)
         try:
@@ -163,7 +165,7 @@ def socket_ports(listen):
     return sorted(groups), pair in modes
 
 
-def select_source(current, requested, unattended):
+def select_source(current, requested, unattended, verb="替换"):
     require(current, '没有可替换的 SSH 端口')
     if requested is not None:
         require(requested in current, f'指定的旧端口不在 SSH 监听列表 {current}')
@@ -172,12 +174,35 @@ def select_source(current, requested, unattended):
         return current[0]
     print(f'当前 SSH 监听端口：{current}')
     require(not unattended and sys.stdin.isatty(),
-            '多个 SSH 端口，请用 --from-port 指定要替换的端口')
+            '多个 SSH 端口，请明确指定旧端口')
     while True:
-        value = input('请选择要替换的旧端口（其他端口保留）：').strip()
+        value = input(f'请选择要{verb}的旧端口（其他端口保留）：').strip()
         if value in map(str, current):
             return int(value)
         print('请输入列表中的端口号。')
+
+
+def plan(args, current):
+    action = args.action
+    if not action and (args.port or args.from_port):
+        action = 'replace'
+    if not action:
+        require(not args.yes and sys.stdin.isatty(), '请指定操作和端口')
+        print(f'当前 SSH 监听端口：{current}')
+        options = {'1': 'add', '2': 'replace', '3': 'delete'}
+        while not action:
+            value = input('1 新增   2 替换   3 删除   0 退出：').strip()
+            require(value != '0', '已退出')
+            action = options.get(value)
+    require(not args.yes or args.port, '无人值守模式必须提供端口')
+    if action == 'delete':
+        require(not args.ufw, '删除监听不修改防火墙，请省略 --ufw')
+        require(len(current) > 1, '不能删除最后一个 SSH 端口')
+        return select_source(current, args.port, args.yes, '删除'), None
+    old = None
+    if action == 'replace':
+        old = select_source(current, args.from_port, args.yes)
+    return old, args.port or choose_port(current)
 
 
 def switch(args):
@@ -203,24 +228,29 @@ def switch(args):
     else:
         current = sorted(set(effective()))
         verify(current)
-    old = select_source(current, args.from_port, args.yes)
-    keep = [p for p in current if p != old]
-    if keep:
-        print(f'待替换端口 {old}，保留 SSH 端口 {keep}')
-    new = args.port if args.port is not None else choose_port(old)
-    if new == old:
-        print(f'{old} 已生效，SSH 响应正常')
-        return
-    require(not listeners(new), f'端口 {new} 被占用')
+    old, new = plan(args, current)
+    if new is not None:
+        if new == old:
+            print(f'{old} 已生效，SSH 响应正常')
+            return
+        require(new not in current and not listeners(new), f'端口 {new} 被占用')
+    final = sorted([p for p in current if p != old] + ([new] if new else []))
     ufw = shutil.which('ufw') and 'Status: active' in run('ufw', 'status')
-    print(f'{unit}  {old} → {new}    UFW {"已启用" if ufw else "未启用"}')
-    print(f'请先检查云安全组和防火墙。验证命令 ssh -p {new} 用户名@服务器')
+    print(f'{unit}  {current} → {final}    UFW {"已启用" if ufw else "未启用"}')
+    if new:
+        print(f'请先检查云安全组和防火墙。验证命令 ssh -p {new} 用户名@服务器')
+    else:
+        print(f'删除前请通过保留端口登录，例如 ssh -p {final[0]} 用户名@服务器')
     if args.check:
         return
-    if ufw and not args.ufw:
+    if new and ufw and not args.ufw:
         print('保留现有 UFW 规则，请确保已放行新端口。')
     if not args.yes:
-        require(sys.stdin.isatty() and input('开始新旧端口并行验证？[y/N] ').lower() == 'y', '取消')
+        require(sys.stdin.isatty(), '需要交互式终端')
+        if new:
+            require(input('开始验证新端口？[y/N] ').lower() == 'y', '取消')
+        else:
+            confirm()
 
     base = BACKUPS
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -245,17 +275,20 @@ def switch(args):
         verify(ports, old if old not in ports else None)
 
     try:
-        require(not listeners(new), f'端口 {new} 被占用')
+        if new:
+            require(not listeners(new), f'端口 {new} 被占用')
         if ufw and args.ufw:
             status = run('ufw', 'show', 'added')
             require(not re.search(rf'^ufw .*\b{new}\b', status, re.M),
                     '已存在相关 UFW 规则，请检查后省略 --ufw')
             run('ufw', *rule)
             added = True
-        apply(current + [new])
-        if not args.yes:
-            confirm()
-        apply(sorted(keep + [new]))
+        if new:
+            apply(current + [new])
+            if not args.yes:
+                confirm()
+        if old:
+            apply(final)
         require(system('is-enabled', unit) == 'enabled', '开机启动检查失败')
     except BaseException:
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -276,7 +309,7 @@ def switch(args):
         except Exception as error:
             raise RuntimeError(f'恢复未完成，请通过控制台检查 {backup}，{error}') from error
         raise
-    print(f'已切换到 TCP {new}，旧端口 {old} 已停止监听。旧防火墙规则保留。')
+    print(f'当前 SSH 监听端口 {final}，旧防火墙规则保留。')
 
 
 def interrupted(*_):
@@ -286,7 +319,10 @@ def interrupted(*_):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('port', nargs='?', type=port)
-    parser.add_argument('--from-port', type=port, help='指定要替换的旧 SSH 端口')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--add', dest='action', action='store_const', const='add', help='新增端口')
+    modes.add_argument('--delete', dest='action', action='store_const', const='delete', help='删除端口')
+    modes.add_argument('--from-port', type=port, help='指定要替换的旧 SSH 端口')
     parser.add_argument('--check', action='store_true', help='仅预检')
     parser.add_argument('--yes', action='store_true', help='跳过人工登录确认')
     parser.add_argument('--ufw', action='store_true', help='允许所有来源访问新端口')
