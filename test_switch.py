@@ -19,7 +19,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(s.config(data, [2222]), expected)
         self.assertEqual(s.config(expected, [2222]), expected)
 
-    def exercise(self, sock=False, fail=False, busy=False):
+    def exercise(self, sock=False, fail=False, busy=False, multi=False):
         with tempfile.TemporaryDirectory() as d:
             main = Path(d)/'sshd_config'
             drop = Path(d)/'ssh.socket.d'/'override.conf'
@@ -32,11 +32,14 @@ class Tests(unittest.TestCase):
                 if cmd == 'is-enabled':
                     return 'enabled'
                 if cmd == 'show':
+                    if multi and unit == 'ssh.socket':
+                        return '\n'.join(f'{addr}:{p} (Stream)' for p in (10022, 22)
+                                         for addr in ('0.0.0.0', '[::]'))
                     return '[::]:22 (Stream)' if unit == 'ssh.socket' else 'process'
 
             def effective():
-                return [int(line.split()[1]) for line in main.read_text().splitlines()
-                        if line.startswith('Port ')] or [22]
+                return sorted(int(line.split()[1]) for line in main.read_text().splitlines()
+                        if line.startswith('Port ')) or [22]
 
             verify = Mock()
             with patch.multiple(s, MAIN=main, DROP=drop, BACKUPS=Path(d)/'backup',
@@ -44,21 +47,25 @@ class Tests(unittest.TestCase):
                                 listeners=Mock(return_value=busy),
                                 confirm=Mock(side_effect=RuntimeError('timeout'))), \
                     patch('shutil.which', return_value=None), patch('sys.stdin.isatty', return_value=True), patch('builtins.input', return_value='y'):
-                args = argparse.Namespace(port=2222, check=False, yes=not fail, ufw=False)
+                args = argparse.Namespace(port=2222, check=False, yes=not fail, ufw=False, from_port=22 if multi else None)
+                initial = [22, 10022] if multi else [22]
+                final = [2222, 10022] if multi else [2222]
                 if fail or busy:
                     with self.assertRaisesRegex(RuntimeError, 'timeout|占用'):
                         s.switch(args)
                     self.assertEqual(main.read_text(), '#Port 22\n')
                     self.assertFalse(drop.exists())
                     if fail:
-                        verify.assert_called_with([22], 2222)
+                        verify.assert_called_with(initial, 2222)
                 else:
                     s.switch(args)
-                    verify.assert_any_call([22, 2222], None)
-                    verify.assert_called_with([2222], 22)
-                    self.assertEqual(effective(), [2222])
+                    verify.assert_any_call(initial + [2222], None)
+                    verify.assert_called_with(final, 22)
+                    self.assertEqual(effective(), final)
                     self.assertEqual(drop.exists(), sock)
-                    if sock:
+                    if multi:
+                        self.assertEqual(drop.read_text(), s.override(final, True))
+                    elif sock:
                         self.assertIn('ListenStream=\nListenStream=2222\n', drop.read_text())
                 self.assertEqual(main.stat().st_mode & 0o777, 0o600)
 
@@ -89,3 +96,18 @@ class Tests(unittest.TestCase):
 
             with patch('builtins.input', side_effect=answer):
                 self.assertEqual(s.choose_port(22), 2223)
+
+    def test_two_dual_stack_ports(self):
+        self.exercise(sock=True, multi=True)
+
+    def test_restore_both_ports(self):
+        self.exercise(sock=True, multi=True, fail=True)
+
+    def test_source(self):
+        with patch('sys.stdin.isatty', return_value=True), patch('builtins.input', side_effect=['99', '10022']):
+            self.assertEqual(s.select_source([22, 10022], None, False), 10022)
+        self.assertRaises(RuntimeError, s.select_source, [22, 10022], None, True)
+        self.assertRaises(RuntimeError, s.select_source, [22, 10022], 80, False)
+
+    def test_restricted_socket(self):
+        self.assertRaises(RuntimeError, s.socket_ports, '[::]:22 (Stream) 127.0.0.1:10022 (Stream)')
