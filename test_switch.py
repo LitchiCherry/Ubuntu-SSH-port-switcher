@@ -1,0 +1,75 @@
+import argparse
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch, Mock
+import switch as s
+
+
+class Tests(unittest.TestCase):
+    def test_range(self):
+        for value in ['0', '-1', '022', '65536', '22\nPort 33']:
+            self.assertRaises(argparse.ArgumentTypeError, s.port, value)
+        self.assertEqual(s.port('65535'), 65535)
+
+    def test_rewrite(self):
+        body = '#Port 22\nInclude a\nMatch User test\n  X11Forwarding no\n'
+        data = '  PORT = 22\n' + body
+        expected = 'Port 2222\n' + body
+        self.assertEqual(s.config(data, [2222]), expected)
+        self.assertEqual(s.config(expected, [2222]), expected)
+
+    def exercise(self, sock=False, fail=False, busy=False):
+        with tempfile.TemporaryDirectory() as d:
+            main = Path(d)/'sshd_config'
+            drop = Path(d)/'ssh.socket.d'/'override.conf'
+            main.write_text('#Port 22\n')
+            main.chmod(0o600)
+
+            def system(cmd, unit=None, *args, **kwargs):
+                if cmd == 'is-active':
+                    return 'active' if sock or unit == 'ssh.service' else 'inactive'
+                if cmd == 'is-enabled':
+                    return 'enabled'
+                if cmd == 'show':
+                    return '[::]:22 (Stream)' if unit == 'ssh.socket' else 'process'
+
+            def effective():
+                return [int(line.split()[1]) for line in main.read_text().splitlines()
+                        if line.startswith('Port ')] or [22]
+
+            verify = Mock()
+            with patch.multiple(s, MAIN=main, DROP=drop, BACKUPS=Path(d)/'backup',
+                                system=system, effective=effective, verify=verify,
+                                listeners=Mock(return_value=busy),
+                                confirm=Mock(side_effect=RuntimeError('timeout'))), \
+                    patch('shutil.which', return_value=None), patch('sys.stdin.isatty', return_value=True), patch('builtins.input', return_value='y'):
+                args = argparse.Namespace(port=2222, check=False, yes=not fail, ufw=False)
+                if fail or busy:
+                    with self.assertRaisesRegex(RuntimeError, 'timeout|占用'):
+                        s.switch(args)
+                    self.assertEqual(main.read_text(), '#Port 22\n')
+                    self.assertFalse(drop.exists())
+                    if fail:
+                        verify.assert_called_with([22], 2222)
+                else:
+                    s.switch(args)
+                    verify.assert_any_call([22, 2222], None)
+                    verify.assert_called_with([2222], 22)
+                    self.assertEqual(effective(), [2222])
+                    self.assertEqual(drop.exists(), sock)
+                    if sock:
+                        self.assertIn('ListenStream=\nListenStream=2222\n', drop.read_text())
+                self.assertEqual(main.stat().st_mode & 0o777, 0o600)
+
+    def test_service(self):
+        self.exercise()
+
+    def test_socket(self):
+        self.exercise(sock=True)
+
+    def test_timeout(self):
+        self.exercise(sock=True, fail=True)
+
+    def test_conflict(self):
+        self.exercise(busy=True)
