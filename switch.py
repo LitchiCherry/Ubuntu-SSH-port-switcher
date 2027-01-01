@@ -1,5 +1,12 @@
 #!/usr/bin/python3
-"""Ubuntu OpenSSH port switcher."""
+"""Ubuntu 22.04 及以上系统的 SSH 端口切换工具
+
+一键下载并交互运行
+curl -fsSL https://raw.githubusercontent.com/LitchiCherry/Ubuntu-SSH-port-switcher/main/switch.py -o switch.py && sudo python3 switch.py
+
+已下载脚本后，可直接指定端口
+sudo python3 switch.py 2222
+"""
 import argparse
 import fcntl
 import os
@@ -227,7 +234,7 @@ def interrupted(*_):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('port', nargs='?', type=port)
     parser.add_argument('--check', action='store_true', help='仅预检')
     parser.add_argument('--yes', action='store_true', help='跳过人工登录确认')
