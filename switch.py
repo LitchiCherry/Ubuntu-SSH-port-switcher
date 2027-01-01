@@ -93,6 +93,26 @@ def listeners(p):
     return run('ss', '-Hlnpt', f'sport = :{p}')
 
 
+def choose_port(old):
+    while True:
+        rows = run('ss', '-Hlnt').splitlines()
+        # ss -Hlnt: State Recv-Q Send-Q LocalAddress:Port PeerAddress:Port
+        occupied = {int(row.split()[3].rsplit(':', 1)[1]) for row in rows}
+        blocked = occupied | {old}
+        print(f'当前 SSH 端口：{old}   TCP 端口范围：1–65535（建议 1024–65535）')
+        print('不可选端口（当前 SSH 及其他 TCP 监听）：' +
+              '、'.join(map(str, sorted(blocked))), flush=True)
+        try:
+            candidate = port(input('新 SSH 端口：').strip())
+        except argparse.ArgumentTypeError as error:
+            print(error)
+            continue
+        if candidate in blocked or listeners(candidate):
+            print(f'端口 {candidate} 已占用，请重新选择。')
+            continue
+        return candidate
+
+
 def probe(p):
     with socket.create_connection(('127.0.0.1', p), timeout=2) as conn:
         with conn.makefile('rb') as stream:
@@ -158,7 +178,7 @@ def switch(args):
         require(old == int(entries[0][1]), 'socket 与 sshd 端口不一致')
     else:
         verify([old])
-    new = args.port
+    new = args.port if args.port is not None else choose_port(old)
     if new == old:
         print(f'{old} 已生效，SSH 响应正常')
         return
@@ -196,6 +216,7 @@ def switch(args):
         verify(ports, old if old not in ports else None)
 
     try:
+        require(not listeners(new), f'端口 {new} 被占用')
         if ufw and args.ufw:
             status = run('ufw', 'show', 'added')
             require(not re.search(rf'^ufw .*\b{new}\b', status, re.M),
@@ -245,8 +266,6 @@ def main():
                    if '=' in line)
     require(shlex.split(release['ID']) == ['ubuntu'] and
             int(release['VERSION_ID'].strip('"').split('.')[0]) >= 22, '仅支持 Ubuntu 22+')
-    if args.port is None:
-        args.port = port(input('新 SSH 端口：').strip())
     os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
