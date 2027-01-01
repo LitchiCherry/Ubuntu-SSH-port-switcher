@@ -19,7 +19,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(s.config(data, [2222]), expected)
         self.assertEqual(s.config(expected, [2222]), expected)
 
-    def exercise(self, sock=False, fail=False, busy=False, multi=False):
+    def exercise(self, sock=False, fail=False, busy=False, multi=False, action=None):
         with tempfile.TemporaryDirectory() as d:
             main = Path(d)/'sshd_config'
             drop = Path(d)/'ssh.socket.d'/'override.conf'
@@ -47,7 +47,7 @@ class Tests(unittest.TestCase):
                                 listeners=Mock(return_value=busy),
                                 confirm=Mock(side_effect=RuntimeError('timeout'))), \
                     patch('shutil.which', return_value=None), patch('sys.stdin.isatty', return_value=True), patch('builtins.input', return_value='y'):
-                args = argparse.Namespace(port=2222, check=False, yes=not fail, ufw=False, from_port=22 if multi else None)
+                args = argparse.Namespace(action=action, port=22 if action == "delete" else 2222, check=False, yes=not fail, ufw=False, from_port=22 if multi and not action else None)
                 initial = [22, 10022] if multi else [22]
                 final = [2222, 10022] if multi else [2222]
                 if fail or busy:
@@ -55,16 +55,26 @@ class Tests(unittest.TestCase):
                         s.switch(args)
                     self.assertEqual(main.read_text(), '#Port 22\n')
                     self.assertFalse(drop.exists())
-                    if fail:
+                    if fail and action == 'delete':
+                        self.assertFalse(s.BACKUPS.exists())
+                        verify.assert_called_once_with(initial)
+                    elif fail:
                         verify.assert_called_with(initial, 2222)
                 else:
                     s.switch(args)
-                    verify.assert_any_call(initial + [2222], None)
-                    verify.assert_called_with(final, 22)
+                    if action == 'add':
+                        final = sorted(initial + [2222])
+                        verify.assert_called_with(initial + [2222], None)
+                    elif action == 'delete':
+                        final = [10022]
+                        verify.assert_called_with(final, 22)
+                    else:
+                        verify.assert_any_call(initial + [2222], None)
+                        verify.assert_called_with(final, 22)
                     self.assertEqual(effective(), final)
                     self.assertEqual(drop.exists(), sock)
                     if multi:
-                        self.assertEqual(drop.read_text(), s.override(final, True))
+                        self.assertEqual(drop.read_text(), s.override(initial + [2222] if action == 'add' else final, True))
                     elif sock:
                         self.assertIn('ListenStream=\nListenStream=2222\n', drop.read_text())
                 self.assertEqual(main.stat().st_mode & 0o777, 0o600)
@@ -95,7 +105,7 @@ class Tests(unittest.TestCase):
                 return next(choices)
 
             with patch('builtins.input', side_effect=answer):
-                self.assertEqual(s.choose_port(22), 2223)
+                self.assertEqual(s.choose_port([22]), 2223)
 
     def test_two_dual_stack_ports(self):
         self.exercise(sock=True, multi=True)
@@ -111,3 +121,17 @@ class Tests(unittest.TestCase):
 
     def test_restricted_socket(self):
         self.assertRaises(RuntimeError, s.socket_ports, '[::]:22 (Stream) 127.0.0.1:10022 (Stream)')
+
+    def test_add(self):
+        self.exercise(sock=True, multi=True, action='add')
+        self.exercise(action='add')
+
+    def test_delete(self):
+        self.exercise(sock=True, multi=True, action='delete')
+        self.exercise(sock=True, multi=True, action='delete', fail=True)
+
+    def test_menu(self):
+        args = argparse.Namespace(action=None, port=None, from_port=None, yes=False, ufw=False)
+        with patch('sys.stdin.isatty', return_value=True), patch('builtins.input', side_effect=['3', '22', '3']):
+            self.assertEqual(s.plan(args, [22, 10022]), (22, None))
+            self.assertRaisesRegex(RuntimeError, '最后一个', s.plan, args, [22])
