@@ -73,3 +73,19 @@ class Tests(unittest.TestCase):
 
     def test_conflict(self):
         self.exercise(busy=True)
+
+    def test_prompt(self):
+        rows = ('LISTEN 0 128 [::]:443 [::]:*\n'
+                'LISTEN 0 128 0.0.0.0:443 0.0.0.0:*\n'
+                'LISTEN 0 10 127.0.0.1:80 0.0.0.0:*')
+        choices = iter(['65536', '22', '443', '2222', '2223'])
+        with patch.object(s, 'run', return_value=rows), \
+                patch.object(s, 'listeners', side_effect=['busy', '']), \
+                patch('builtins.print') as output:
+            def answer(prompt):
+                self.assertIn('1–65535', output.call_args_list[-2].args[0])
+                self.assertEqual(output.call_args.args[0].split('：')[-1], '22、80、443')
+                return next(choices)
+
+            with patch('builtins.input', side_effect=answer):
+                self.assertEqual(s.choose_port(22), 2223)
