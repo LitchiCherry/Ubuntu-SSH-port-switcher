@@ -2,7 +2,15 @@
 
 面向 Ubuntu 22.04 及以上的标准 OpenSSH Server。使用系统 Python 3、systemd 和 ss，无需编辑配置文件。支持从 22 切到新端口、再次换端口以及切回 22。
 
-## 快速开始
+## 一键运行
+
+先在云安全组和防火墙放行新端口，保留当前 SSH 会话。以下命令会覆盖当前目录的同名脚本，运行后按提示输入新端口。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LitchiCherry/Ubuntu-SSH-port-switcher/main/switch.py -o switch.py && sudo python3 switch.py
+```
+
+## 克隆仓库后运行
 
 保留当前 SSH 会话，确保能使用云控制台救援。先在云安全组、路由器和主机防火墙允许管理端 IP 访问新 TCP 端口。以下以 2222 为例。
 
